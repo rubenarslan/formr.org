@@ -355,7 +355,7 @@ class RunSession extends Model {
             return $execute ? $this->execute() : null;
         }
 
-        alert('Run ' . $this->run->name . ':<br /> Oops, this study\'s creator forgot to give it a proper ending (a Stop button), user ' . h($this->session) . ' is dangling at the end.', 'alert-danger');
+        alert('Run ' . $this->run->name . ':<br /> Oops, this study\'s creator forgot to give it a proper ending (Stop Point or Complete), user ' . h($this->session) . ' is dangling at the end.', 'alert-danger');
         $this->end();
         return ['body' => ''];
     }
@@ -365,7 +365,16 @@ class RunSession extends Model {
         $this->debug("Execute");
         
         $result = $this->currentUnitSession->execute();
-        $this->debug($result, true);
+        $this->debug(!empty($result['quota_terminal']) ? ['quota_terminal'=>true] : $result, true);
+
+        // QuotaRuntime already committed run and unit terminal state together. Keep the
+        // position/current unit for retries, including after a lost provider redirect.
+        if (!empty($result['quota_terminal'])) {
+            $this->ended = $result['ended_at'];
+            $this->currentUnitSession->ended = $result['ended_at'];
+            $this->currentUnitSession->state = 'ENDED';
+            return isset($result['redirect']) ? ['redirect'=>$result['redirect']] : ['body'=>$result['content']];
+        }
 
         if (!empty($result['expired'])) {
             $this->debug("EXPIRE");
@@ -531,7 +540,9 @@ class RunSession extends Model {
             $u = $row;
             $u['id'] = $u['unit_id'];
             $unit = RunUnitFactory::make($this->run, $u);
-            $this->currentUnitSession = new UnitSession($this, $unit, $row);
+            // The constructor accepts lookup keys only; reload the trusted row so
+            // resumed units retain their run-unit identity and persisted state.
+            $this->currentUnitSession = new UnitSession($this, $unit, ['id' => $row['id'], 'load' => true]);
             return $this->currentUnitSession;
         } else {
             return false;

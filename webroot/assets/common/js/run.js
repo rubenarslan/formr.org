@@ -1,6 +1,7 @@
 /*jshint scripturl:true*/
 /* global hljs,  */
 import hljs from "highlight.js";
+import { initQuotaEditor } from "./quota-editor.js";
 import {
   bootstrap_alert,
   bootstrap_modal,
@@ -19,6 +20,11 @@ import {
   }
   RunUnit.prototype.init = function (content) {
     this.block.htmlPolyfill($($.parseHTML(content))); // .html annoying but necessary, somewhere in here a clone where there should be none, appears
+    this.quotaEditor = initQuotaEditor(this.block[0]);
+    const providerMode = this.block.find('[name=provider_mode]');
+    const showProviderDetails = () => this.block.find('.quota-provider-details').prop('hidden', providerMode.val() !== 'provider');
+    providerMode.on('change', showProviderDetails);
+    showProviderDetails();
     this.position = this.block.find(".run_unit_position input.position");
 
     this.position_changed = false;
@@ -86,6 +92,8 @@ import {
 
     this.unsavedChanges = false;
     this.save_button = this.block.find("a.unit_save");
+    this.block.find('.quota-activate').on('click', (event) => this.confirmQuotaActivation(event));
+    this.block.find('.quota-reopen').on('click', (event) => this.confirmQuotaReopening(event));
 
     this.block.find("button.from_days").on("click", function (e) {
       e.preventDefault();
@@ -372,8 +380,66 @@ import {
     return isValid;
   }
 
-  RunUnit.prototype.save = function (e) {
+  RunUnit.prototype.confirmQuotaActivation = function (event) {
+    event.preventDefault();
+    if (this.run.units.some((unit) => unit.position_changed)) {
+      bootstrap_alert('Save the module order with Reorder before activating quotas and completion.', 'Not activated.', this.block);
+      return false;
+    }
+    if (this.run.units.some((unit) => unit.quotaEditor && unit.unsavedChanges)) {
+      bootstrap_alert('Save your changes to Quota before activating quotas and completion.', 'Not activated.', this.block);
+      return false;
+    }
+    var $modal = $($.parseHTML(getHTMLTemplate('tpl-confirmation', {
+      content: '<h4>Activate quotas and completion?</h4><p>This locks tables, variables, categories and provider settings until you explicitly reopen the configuration.</p><p>Existing counts for matching table and group codes are retained. Changed ranges or variables do not reclassify earlier participants. Limits and counts remain editable under Quotas.</p>',
+      yes_url: '', no_url: '',
+    })));
+    $modal.find('.btn-yes').text('Activate').one('click', (e) => {
+      $modal.modal('hide');
+      this.save(e, true);
+    });
+    $modal.find('.btn-no').text('Cancel');
+    $modal.on('hidden.bs.modal', () => $modal.remove()).modal('show');
+    return false;
+  };
+
+  RunUnit.prototype.confirmQuotaReopening = function (event) {
+    event.preventDefault();
+    if (this.run.units.some((unit) => unit.block.find('.quota-editor, .quota-provider').length && unit.unsavedChanges)) {
+      bootstrap_alert('Save your changes to Quota and Complete before reopening the configuration.', 'Not reopened.', this.block);
+      return false;
+    }
+    var $modal = $($.parseHTML(getHTMLTemplate('tpl-confirmation', {
+      content: '<h4>Reopen quota configuration?</h4><p><strong>Changing quotas during a study can affect your sample and make existing counts inconsistent with the new groups.</strong></p><ul><li>Matching table and group codes retain their counts, even if you change their variables or ranges. New codes start at zero. Previously used codes retain their old counts if reused.</li><li>Earlier participants are not reclassified. Removed groups and their previous assignments are retained. Questionnaire responses are not deleted.</li><li>Changing provider settings can affect return links for participants already in the study.</li><li>Current rules stay in use while you edit. Changes take effect only when you activate them again in Complete. Check and correct counts afterwards.</li></ul><label><input type="checkbox" class="quota-reopen-confirmation"> I understand the consequences and want to reopen the configuration.</label>',
+      yes_url: '', no_url: '',
+    })));
+    const $confirm = $modal.find('.btn-yes').text('Reopen configuration').removeClass('btn-success').addClass('btn-danger').prop('disabled', true);
+    $modal.find('.quota-reopen-confirmation').on('change', function () { $confirm.prop('disabled', !this.checked); });
+    $confirm.one('click', () => {
+      $modal.modal('hide');
+      this.block.find('.quota-reopen').prop('disabled', true);
+      $.ajax({ url: this.run.url + '/ajax_reopen_quotas', method: 'POST', dataType: 'html' })
+        .done(() => this.run.units.filter((unit) => unit.block.find('.quota-editor, .quota-provider').length).forEach((unit) => {
+          this.run.loadUnit({ unit_id: unit.unit_id, run_unit_id: unit.run_unit_id }, unit);
+        }))
+        .fail((response) => { this.block.find('.quota-reopen').prop('disabled', false); ajaxErrorHandling(response); });
+    });
+    $modal.find('.btn-no').text('Cancel');
+    $modal.on('hidden.bs.modal', () => $modal.remove()).modal('show');
+    return false;
+  };
+
+  RunUnit.prototype.save = function (e, activateQuota = false) {
     e.preventDefault();
+    if (this.quotaEditor && !this.quotaEditor.sync()) return false;
+    if (activateQuota) {
+      if (this.block.find('.quota-activate').prop('disabled')) return false;
+      if (this.run.units.some((unit) => unit.quotaEditor && unit.unsavedChanges)) {
+        bootstrap_alert('Save your changes to Quota before activating quotas and completion.', 'Not activated.', this.block);
+        return false;
+      }
+      this.block.find('.quota-activate').prop('disabled', true);
+    }
 
     // Flush ACE editor sessions into their underlying textareas before
     // anything reads .val() on them. validatePushMessage and the
@@ -399,7 +465,7 @@ import {
     $.ajax({
       url: this.run.url + "/" + this.save_button.attr("href"),
       dataType: "html",
-      data: this.save_inputs.serialize(),
+      data: this.save_inputs.serialize() + (activateQuota ? '&quota_activate=1' : ''),
       method: "POST",
     })
       .done(
@@ -418,6 +484,11 @@ import {
             this.unsavedChanges = false;
             this.test_button.removeAttr("disabled");
           }
+          if (activateQuota) {
+            this.run.units.filter((unit) => unit.block.find('.quota-editor').length).forEach((unit) => {
+              this.run.loadUnit({ unit_id: unit.unit_id, run_unit_id: unit.run_unit_id }, unit);
+            });
+          }
 
           // not necessary because it's reloaded. should I be more economic about all this DOM and HTTP jazz? there's basically 2 situations where a reload makes things easier: emails where the accounts have been updated, surveys which went from "open" to "chose one". One day...
         }, this)
@@ -425,6 +496,7 @@ import {
       .fail(
         $.proxy(function (e, x, settings, exception) {
           this.save_button.removeAttr("disabled").html(old_text);
+          this.block.find('.quota-activate').prop('disabled', false);
           ajaxErrorHandling(e, x, settings, exception);
         }, this)
       );
@@ -436,10 +508,11 @@ import {
   // Hook up ACE editor to all textareas with data-editor attribute
   RunUnit.prototype.hookAceToTextarea = function (textarea) {
     var mode = textarea.data("editor");
+    var fullWidth = textarea.data("editor-width") === "full";
 
     var editDiv = $("<div>", {
       position: "absolute",
-      width: textarea.width(),
+      width: fullWidth ? "100%" : textarea.width(),
       height: textarea.height(),
       class: textarea.attr("class"),
     }).insertBefore(textarea);
@@ -460,7 +533,7 @@ import {
     this.editor.renderer.setShowGutter(false);
 
     session.setUseWrapMode(true);
-    session.setWrapLimitRange(42, 42);
+    session.setWrapLimitRange(fullWidth ? null : 42, fullWidth ? null : 42);
     session.setMode("ace/mode/" + mode);
 
     this.editor.on("change", $.proxy(this.changes, this));
@@ -914,9 +987,11 @@ import {
     }
 
     var $elements = context.find(
-      ".import_run_units, .run_unit_description, .position, .remove_unit_from_run, .reorder_units, .unit_save, .form-control, select, .from_days, .add_run_unit"
+      ".import_run_units, .run_unit_description, .position, .remove_unit_from_run, .reorder_units, .unit_save, .quota-activate, .quota-reopen, .form-control, select, .from_days, .add_run_unit"
     );
     $elements.each(function (i, elm) {
+      // Unlocking the run must not unlock an activated quota definition.
+      if (elm.closest('.quota-editor[data-readonly="1"], .quota-provider[disabled]')) return;
       if (on) {
         $("#run-unit-choices").hide();
         if (elm.onclick) {
@@ -948,14 +1023,29 @@ import {
   };
 
   Run.prototype.publicToggle = function (e) {
+    e.preventDefault();
     var $this = $(this);
-    $this.parents(".btn-group").find(".btn-checked").removeClass("btn-checked");
-    $this.toggleClass("btn-checked", 1);
+    var $group = $this.closest('.btn-group');
+    if ($group.data('public-pending')) return false;
+    $group.data('public-pending', true);
     $.ajax({
       url: $this.attr("href"),
       dataType: "html",
       method: "POST",
-    }).fail(ajaxErrorHandling);
+    }).done(function () {
+      $group.find('.btn-checked').removeClass('btn-checked');
+      $this.addClass('btn-checked');
+    }).fail(function (response) {
+      var $alerts = $(response.responseText || '').find('.alert').addBack('.alert');
+      if (response.status === 400 && $alerts.length) {
+        $('.alerts-container').prepend($alerts);
+        $alerts[0].scrollIntoView({ block: 'center' });
+      } else {
+        ajaxErrorHandling(response);
+      }
+    }).always(function () {
+      $group.data('public-pending', false);
+    });
     return false;
   };
 

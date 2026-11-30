@@ -351,6 +351,31 @@ class AdminRunController extends AdminController
     }
 
 
+    private function exportQuotaCodebookAction() {
+        $rows=$seen=[];
+        foreach ($this->run->getAllSurveys() as $entry) {
+            if (isset($seen[$entry['id']])) { continue; }
+            $seen[$entry['id']]=true;
+            $survey=SurveyStudy::loadById($entry['id']);
+            if (!$survey || (int)$survey->user_id!==(int)$this->user->id || $survey->hide_results || $survey->unlinked) { continue; }
+            foreach ($survey->getQuotaExportCodebook((int)$this->run->id) as $row) {
+                $rows[]=['survey'=>$survey->name]+$row;
+            }
+        }
+        if (!$rows) {
+            alert('No quota codebook is available for this run yet. Save and activate its quotas first.', 'alert-info');
+            return $this->request->redirect(admin_run_url($this->run->name));
+        }
+        $stream=fopen('php://temp','w+');
+        fputcsv($stream,array_keys($rows[0]),',','"','');
+        foreach ($rows as $row) { fputcsv($stream,array_values($row),',','"',''); }
+        rewind($stream); $csv=stream_get_contents($stream); fclose($stream);
+        $this->response->setContentType('text/csv; charset=UTF-8');
+        $this->response->setHeader('Content-Disposition','attachment; filename="'.$this->run->name.'_quota_codebook.csv"');
+        $this->response->setHeader('Cache-Control','no-store, private');
+        return $this->sendResponse($csv);
+    }
+
     private function exportDataAction()
     {
         $run = $this->run;
@@ -505,6 +530,55 @@ class AdminRunController extends AdminController
 
         $this->setView('run/random_groups', array('users' => $pdoStatement->fetchAll(PDO::FETCH_ASSOC)));
         return $this->sendResponse();
+    }
+
+    private function quotasAction()
+    {
+        $overview=new QuotaOverview($this->fdb->pdo());
+        $cohort=$this->request->str('cohort','field');
+        $posted=[];
+        if (Request::isHTTPPostRequest()) {
+            $posted=$this->request->getParams();
+            $posted['definition_hash']=$this->request->str('definition_hash');
+            $posted['operation_key']=$this->request->str('operation_key');
+            try {
+                $posted['rows']=QuotaOverview::decodeRows($this->request->getParam('rows_json'));
+                $overview->save((int)$this->run->id,(int)$this->user->id,$cohort,
+                    $this->request->int('quota_id'),$this->request->str('definition_hash'),
+                    $posted['rows'],$this->request->str('operation_key'));
+                alert('Quotas saved.','alert-success');
+                $this->request->redirect(admin_run_url($this->run->name,'quotas?cohort='.$cohort));
+            } catch (InvalidArgumentException | DomainException $error) {
+                alert(h($error->getMessage()),'alert-danger');
+            }
+        }
+        $snapshot=$overview->read((int)$this->run->id,(int)$this->user->id,$cohort);
+        $shareKey=(new QuotaMonitor($this->fdb->pdo()))->key((int)$this->run->id,(int)$this->user->id);
+        $this->response->setHeader('Cache-Control','no-store, private');
+        $this->response->setHeader('Referrer-Policy','no-referrer');
+        $this->setView('run/quotas',['quota_overview'=>$snapshot,'cohort'=>$cohort,'posted'=>$posted,
+            'provider_link'=>$shareKey===null ? null : run_url($this->run->name,'quotas',['key'=>$shareKey]),
+            'operation_key'=>preg_match('/\A[A-Za-z0-9_-]{1,64}\z/',$posted['operation_key']??'')
+                ? $posted['operation_key'] : bin2hex(random_bytes(24))]);
+        return $this->sendResponse();
+    }
+
+    private function quotaShareAction()
+    {
+        if (!Request::isHTTPPostRequest()) {
+            $this->response->setHeader('Allow','POST');
+            $this->response->badMethod('Method not allowed.');
+        }
+        $monitor=new QuotaMonitor($this->fdb->pdo());
+        $action=$this->request->str('share_action');
+        if ($action==='enable') {
+            $monitor->enable((int)$this->run->id,(int)$this->user->id);
+            alert('Provider link created. Anyone with this link can view field quota statistics.','alert-success');
+        } elseif ($action==='revoke') {
+            $monitor->revoke((int)$this->run->id,(int)$this->user->id);
+            alert('Provider link revoked.','alert-success');
+        } else { $this->response->badRequest('Invalid provider link action.'); }
+        $this->request->redirect(admin_run_url($this->run->name,'quotas'));
     }
 
     private function overviewAction()
@@ -749,6 +823,7 @@ class AdminRunController extends AdminController
                 'title' => 'Add Survey',
                 'icon' => 'fa-pencil-square',
             ),
+            'Quota' => array('title' => 'Add Quota (development version)', 'icon' => 'fa-users'),
             'External' => array(
                 'title' => 'Add External Link',
                 'icon' => 'fa-external-link-square',
@@ -781,6 +856,7 @@ class AdminRunController extends AdminController
                 'title' => 'Add shuffle (Randomise Participants)',
                 'icon' => 'fa-random',
             ),
+            'Complete' => array('title' => 'Add Complete (development version)', 'icon' => 'fa-check-circle'),
             'Page' => array(
                 'title' => 'Add a Stop Point',
                 'icon' => 'fa-stop',

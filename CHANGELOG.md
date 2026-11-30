@@ -2,6 +2,29 @@
 
 The format is based on [Keep a Changelog](http://keepachangelog.com/) and this project adheres to [Semantic Versioning](http://semver.org/).
 
+## [Unreleased]
+
+### Added
+- 2026-10-18: Revise quota interface and help text around study actions and participant flow. Add a crossed-quota run example, a provider ID/placeholder example and a count-correction example. Clarify shared limits, zero-limit resets, refresh behavior and retry messages; counting, validation rules and controls are unchanged.
+- 2026-10-17: Portable Quota/Complete run JSON definitions with source-occurrence remapping and current limits. Import creates inactive drafts; counts, history, statistics keys and panel-provider profiles are excluded. Explicit no-provider mode is retained. Missing sources remain editable and cannot activate. Normal Page imports preserve the empty provider-exit choice.
+- 2026-10-17: Linked survey result downloads include saved quota status, completion evidence and dynamically named group columns between administrative fields and survey items. All six existing formats use the same column plan; a separate CSV quota codebook explains actual names and groups. Collisions are resolved without overwriting answers. Internal result readers, unlinked surveys and exports without active quotas retain their existing behavior.
+- 2026-10-16: Revocable provider quota statistics at the existing study URL plus `/quotas/`. Owner-created links expose field group aggregates only, load fresh values on reload and reject write methods. Standalone HTML includes overfill/zero-limit handling; the monitor action does not start a participation. Patch 064 adds per-run sharing keys.
+- 2026-10-15: Simplify quota count edits: no explanation field; actor, timestamp and delta are logged automatically. Fulfillment cells use native green styling at 100% and above, preserving actual overfill percentages.
+- 2026-10-15: Researcher Quotas page, always available in the run menu. Native group tables show limits, cohort counts and fulfilment before or after activation. Refresh and whole-page Save; audited count differences preserve concurrent completions, and repeated submissions are deduplicated atomically. Patch 063 stores save receipts. Active run-editor limits reflect overview edits.
+- 2026-10-15: Quota/Complete forms use native formr styling with compact group tables and English interface text. The local preview uses the actual module wrapper/styles and includes Complete/end-page views. Module explanations describe configuration, counting and provider exits. Identifiers and counting behavior are unchanged.
+- 2026-10-15: Explicit quota activation, native admission/completion execution and retry-safe terminal exits. One configurable provider profile per run or explicit local completion; captured provider identities, three return URL templates and Page screen-out option. Test exits show plain text only. Patch 062 and lifecycle/provider regression tests; monitors, response exports and full application acceptance remain pending.
+- 2026-10-15: Development Quota/Complete run-editor entries and owner-validated quota drafts. Supports variable selection, integer ranges, category crossing and limits; drafts do not execute participant admission/completion yet. Patch 061, browser fixture, DOM and MariaDB draft tests added.
+- 2026-10-15: Saved demographic answer adapter for the quota core. Resolves exact survey run-unit and variable bindings, validates ownership/metadata and distinguishes unanswered items from broken or ambiguous sources. Additional MariaDB tests; editor and run-unit lifecycle integration remain pending.
+- 2026-10-15: Quota persistence core with atomic admission, unique completion, separate test/field totals and audited, retry-safe count/limit changes. Opt-in MariaDB tests cover concurrent writers and rollback failures. Additive patch 060; run-unit, lifecycle and deletion integration still required before deployment.
+- 2026-10-14: Initial quota rule evaluator with automatic category cross-products, inclusive integer ranges, gap diagnostics and all-table eligibility checks. Invalid definitions or count snapshots raise errors separately from participant rejections. Standalone unit tests added. Not yet connected to run units, persistence or provider redirects.
+
+### Fixes
+- Quota overview saves submit all group values as one JSON field, avoiding PHP's default input-variable limit at 500 groups. Values remain exact strings until server validation; ownership, complete-group checks, concurrency and retry protection retain their existing behavior. No schema or PHP configuration change is required.
+- 2026-10-17: Address quota audit findings: refuse protected run/account cleanup before side effects; commit run database deletion before removing physical files, with rollback on failure. Refused API structure replacement returns a conflict rather than old-unit success. Limit crossed quota groups to 500 across all tables per run, checked before expansion in the editor and server. No participant-deletion workflow or schema change.
+- 2026-10-15: Resumed run-unit sessions now reload their trusted database row through the constructor's supported lookup path. Prevents Quota/Complete retries from losing run-unit identity after page reload. Two regression cases and local authenticated participant acceptance documented in `documentation/agent_doc/QUOTA_BROWSER_ACCEPTANCE.md`.
+- 2026-10-15: Quota sources accept the legacy NULL validity flag left by native survey imports and resolve physical table names according to MariaDB's case-sensitivity setting. Ownership ambiguity remains an error, including case variants on Windows. Three additional MariaDB regression cases.
+- 2026-10-15: Webpack's Babel exclusion for core-js/regenerator-runtime now recognizes Windows path separators. Prevents recursively injected polyfills from crashing browser startup before CSS is installed.
+
 ## [v1.1.1] - 11.06.2026
 
 ### Fixes

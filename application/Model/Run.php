@@ -217,13 +217,14 @@ class Run extends Model
     }
 
     /**
-     * Cascade-delete the run: files, units (via deleteUnits() — sessions
+     * Cascade-delete an unprotected run: files, units (via deleteUnits() — sessions
      * cascade via the schema's ON DELETE CASCADE FKs from those), then
      * the survey_runs row itself. There's no "delete the run but keep
      * the units" use case — orphaned units have no run to belong to.
      *
-     * Safety is provided by each caller's own confirmation UX, NOT by
-     * this method:
+     * Authorization and confirmation are each caller's responsibility.
+     * This method protects quota references and commits database cleanup
+     * before deleting physical files. Caller confirmation:
      *   - admin "Danger Zone → Delete run" requires typing the run name
      *     to match (templates/admin/run/delete_run.php) and shows the
      *     user-session count before the click.
@@ -233,22 +234,48 @@ class Run extends Model
      */
     public function delete()
     {
+        $pdo = $this->db->pdo();
+        $started = false;
         try {
-            $this->deleteFiles();
+            if ($pdo->inTransaction()) { throw new LogicException('Run deletion must own its transaction.'); }
+            $pdo->beginTransaction();
+            $started = true;
+            // Activation and statistics-link creation take this same lock.
+            $lock = $pdo->prepare('SELECT id FROM survey_runs WHERE id=? FOR UPDATE');
+            $lock->execute([$this->id]);
+            if (!$lock->fetchColumn()) { throw new DomainException('The run no longer exists.'); }
+            $this->assertQuotaDeletionAllowed();
+            $files = $this->db->find('survey_uploaded_files', ['run_id'=>$this->id], ['cols'=>['id','new_file_path']]);
             $this->deleteUnits();
-
+            foreach ($files as $file) { $this->db->delete('survey_uploaded_files', ['id'=>$file['id']]); }
             $this->db->delete('survey_runs', array('id' => $this->id));
+            $pdo->commit();
+            // Irreversible filesystem changes happen only after successful database deletion.
+            foreach ($files as $file) {
+                $path = APPLICATION_ROOT . 'webroot/' . $file['new_file_path'];
+                if (file_exists($path)) { @unlink($path); }
+            }
             alert("<strong>Success.</strong> Successfully deleted run '{$this->name}'.", 'alert-success');
             return true;
         } catch (Exception $e) {
+            if ($started && $pdo->inTransaction()) { $pdo->rollBack(); }
             formr_log_exception($e, __METHOD__);
-            alert(__('Could not delete run %s.', $this->name), 'alert-danger');
+            alert($e instanceof DomainException ? h($e->getMessage()) : __('Could not delete run %s.', $this->name), 'alert-danger');
             return false;
+        }
+    }
+
+    public function assertQuotaDeletionAllowed(): void
+    {
+        if ($this->db->findValue('survey_quotas', ['run_id'=>$this->id], 'id')
+            || $this->db->findValue('survey_quota_shares', ['run_id'=>$this->id], 'run_id')) {
+            throw new DomainException('Runs with activated quotas or a provider statistics link cannot be deleted.');
         }
     }
 
     public function deleteUnits()
     {
+        $this->assertQuotaDeletionAllowed();
         $this->db->delete('survey_run_special_units', array('run_id' => $this->id));
         $this->db->delete('survey_run_units', array('run_id' => $this->id));
     }
@@ -260,6 +287,12 @@ class Run extends Model
         }
 
         if ($public > 0) {
+            try {
+                (new QuotaPublication($this->db->pdo()))->assertReady((int) $this->id);
+            } catch (DomainException $error) {
+                alert(h($error->getMessage()), 'alert-warning');
+                return false;
+            }
             $run_expiry = $this->expiresOn;
             $problem = false;
             if ($run_expiry === null && Config::get('keep_study_data_for_months_maximum') !== INF) {
@@ -609,7 +642,7 @@ class Run extends Model
         $select = $this->db->select(array('unit_id'));
         $select->from('survey_run_units');
         $select->join('survey_units', 'survey_units.id = survey_run_units.unit_id');
-        $select->where(array('run_id' => $this->id, 'type' => 'Privacy'));
+        $select->where(array('run_id' => $this->id, 'survey_units.type' => 'Privacy'));
 
         return $select->fetchColumn() !== false;
     }
@@ -626,7 +659,7 @@ class Run extends Model
 
     public function getAllUnitTypes()
     {
-        $select = $this->db->select(array('survey_run_units.id' => 'run_unit_id', 'unit_id', 'position', 'type', 'description'));
+        $select = $this->db->select(array('survey_run_units.id' => 'run_unit_id', 'unit_id', 'position', 'survey_units.type' => 'type', 'description'));
         $select->from('survey_run_units');
         $select->join('survey_units', 'survey_units.id = survey_run_units.unit_id');
         $select->where(array('run_id' => $this->id))->order('position');
@@ -1170,7 +1203,15 @@ class Run extends Model
                 }
 
                 Session::globalRefresh();
-                $output = $runSession->execute();
+                $entryFailure = null;
+                try {
+                    (new QuotaProviderStore($this->db->pdo()))->capture((int) $this->id,(int) $runSession->id,$_GET);
+                } catch (Throwable $error) {
+                    // Do not expose provider identities or database details in participant output.
+                    formr_log_exception(new RuntimeException('Run execution failed (' . get_class($error) . ').'), 'Quota/runtime');
+                    $entryFailure = ['body'=>'<p>This study is temporarily unavailable. Please try again later or contact the study team.</p>'];
+                }
+                $output = $entryFailure ?? $runSession->execute();
             } else {
                 $runSession->createUnitSession($this->getServiceMessage(), false, false);
                 $output = $runSession->executeTest();
@@ -1254,6 +1295,13 @@ class Run extends Model
         $SPR = new SpreadsheetReader();
         // Save run units
         foreach ($units as $i => &$unit) {
+            if (in_array($unit->type, ['Quota','Complete'], true)) {
+                // Both the browser exporter and API use the owner's saved definition, never form fields.
+                $row = $this->db->findRow('survey_run_units', ['id'=>(int) ($unit->run_unit_id ?? 0), 'run_id'=>$this->id]);
+                if (!$row) { throw new DomainException('Export requires a Quota or Complete unit from this run.'); }
+                $saved = RunUnitFactory::make($this, ['id'=>$row['unit_id'], 'run_unit_id'=>$row['id'], 'type'=>$unit->type]);
+                $unit = (object) $saved->getExportUnit();
+            }
             if ($inc_survey && $unit->type === 'Survey') {
                 $survey = SurveyStudy::loadById($unit->unit_id);
                 $unit->survey_data = $SPR->exportItemTableJSON($survey, true);
@@ -1303,6 +1351,7 @@ class Run extends Model
             $unit = RunUnitFactory::make($this, $u);
             $ex_unit = $unit->getExportUnit();
             $ex_unit['unit_id'] = $unit->id;
+            $ex_unit['run_unit_id'] = $unit->run_unit_id;
             $units[] = (object) $ex_unit;
         }
         $export = $this->export($this->name, $units, true);
@@ -1341,7 +1390,15 @@ class Run extends Model
         }
 
         $units = (array) $json->units;
+        try {
+            $units = QuotaStructure::prepareImport($units);
+            (new QuotaStructure($this->db->pdo()))->assertImportTarget((int) $this->id,(int) $this->user_id,$units,(int) $start_position);
+        } catch (InvalidArgumentException | DomainException $error) {
+            alert(h($error->getMessage()), 'alert-danger');
+            return false;
+        }
         $createdUnits = [];
+        $importedSurveys = $importedQuotaUnits = [];
 
         foreach ($units as $unitData) {
             // Cast to object to be safe, though json_decode usually returns objects
@@ -1359,6 +1416,7 @@ class Run extends Model
             }
 
             // Calculate new absolute position
+            $exportedPosition = (int) $unit->position;
             $unit->position = $start_position + (int)$unit->position;
 
             $options = [];
@@ -1436,15 +1494,49 @@ class Run extends Model
             $unitVars = (array)$unit;
             unset($unitVars['user_id']);
             $options = array_merge($options, $unitVars);
+            if (in_array($unit->type, ['Quota','Complete'], true)) {
+                // Only content needed to create a fresh, inactive unit reaches the model.
+                $options = array_intersect_key($options, array_flip(['type','position','description']));
+            }
 
             $unitObj = RunUnitFactory::make($this, $options);
 
             if ($unitObj) {
                 $unitObj->create($options);
+                if ($unit->type === 'Survey') {
+                    // createFromData creates its own Survey instance; resolve the actual new run-unit link.
+                    $row = $this->db->findRow('survey_run_units', ['run_id'=>$this->id,'position'=>$unit->position]);
+                    if ($row && $this->db->findValue('survey_units',['id'=>$row['unit_id']],'type') === 'Survey') {
+                        $importedSurveys[$exportedPosition] = (int) $row['id'];
+                        $unitObj = RunUnitFactory::make($this, ['id'=>$row['unit_id'],'run_unit_id'=>$row['id'],'type'=>'Survey']);
+                    }
+                }
+                if (in_array($unit->type, ['Quota','Complete'], true)) {
+                    $importedQuotaUnits[] = [$unitObj,$unit];
+                }
                 if ($unitObj->valid) {
                     $createdUnits[$unitObj->position] = $unitObj->displayForRun(Site::getInstance()->renderAlerts());
                 }
             }
+        }
+
+        $structure = new QuotaStructure($this->db->pdo());
+        foreach ($importedQuotaUnits as [$object,$data]) {
+            if ($data->type === 'Quota') {
+                $ready = $structure->importQuota((int) $this->id,(int) $object->run_unit_id,
+                    (int) $this->user_id,$data->quota_definition,$importedSurveys);
+                if (!$ready) { alert('Quota draft imported. Select supported variables from preceding surveys before activation.', 'alert-warning'); }
+            } else {
+                $structure->importComplete((int) $this->id,(int) $object->run_unit_id,(int) $this->user_id,$data->provider_mode);
+                if (isset($data->completion_page)) {
+                    (new QuotaCompletionPage($this->db->pdo()))->save((int)$this->id,(int)$object->run_unit_id,
+                        (int)$this->user_id,(array)$data->completion_page);
+                }
+            }
+            $createdUnits[$object->position] = $object->displayForRun(Site::getInstance()->renderAlerts());
+        }
+        if ($importedQuotaUnits) {
+            alert('Quotas were imported as inactive drafts. Review variables and Complete settings before activation. Provider profiles are excluded.', 'alert-info');
         }
 
         // 7. Import Settings if present
@@ -1463,6 +1555,13 @@ class Run extends Model
      */
     public function replaceUnits($json_string)
     {
+        // Replacing links cannot safely replace an existing immutable quota lifecycle or its draft.
+        $quota = $this->db->findValue('survey_quota_drafts',['run_id'=>$this->id],'run_id');
+        $active = $this->db->findValue('survey_quotas',['run_id'=>$this->id],'run_id');
+        if ($quota || $active) {
+            alert('Structure replacement is unavailable for a run with saved quotas. Import into a new run.', 'alert-danger');
+            return false;
+        }
         $this->db->beginTransaction();
 
         try {

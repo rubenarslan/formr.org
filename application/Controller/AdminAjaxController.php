@@ -394,10 +394,22 @@ class AdminAjaxController {
         $run = $this->controller->run;
         $pub = $this->request->int('public');
         if (!$run->togglePublic($pub)) {
-            $this->response->setStatusCode(500, 'Bad Request');
+            $this->response->setStatusCode(400, 'Bad Request');
         }
         $content = $this->site->renderAlerts();
         return $this->response->setContent($content);
+    }
+
+    private function ajaxReopenQuotas() {
+        if (!Request::isAjaxRequest() || !Request::isHTTPPostRequest()) { formr_error(406, 'Not Acceptable'); }
+        try {
+            $run=$this->controller->run;
+            (new QuotaStore($this->dbh->pdo()))->reopen((int)$run->id,(int)$run->user_id);
+        } catch (DomainException $error) {
+            $this->response->setStatusCode(400,'Bad Request');
+            return $this->response->setContent('<div class="alert alert-danger">'.h($error->getMessage()).'</div>');
+        }
+        return $this->response->setContent('');
     }
 
     private function ajaxSaveRunUnit() {
@@ -416,7 +428,13 @@ class AdminAjaxController {
             }
 
             $unit = RunUnitFactory::make($run, $params);
-            $unit->create($params);
+            try {
+                $unit->create($params);
+            } catch (InvalidArgumentException | DomainException $error) {
+                if (!in_array($unit->type, ['Quota', 'Complete'], true)) { throw $error; }
+                $this->response->setStatusCode(400, 'Bad Request');
+                return $this->response->setContent('<div class="alert alert-danger">' . h($error->getMessage()) . '</div>');
+            }
 
             if ($unit->valid) {
                 $content = $unit->displayForRun($this->site->renderAlerts());

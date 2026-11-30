@@ -1,6 +1,6 @@
 <div class="row run_unit_inner <?= strtolower($unit->type) ?>" data-type="<?= $unit->type ?>">
     <div class="col-xs-12">
-        <h4><input type="text" value="<?= $unit->description ?>" placeholder="Description (click to edit)" class="run_unit_description" name="description"></h4>
+        <h4><input type="text" value="<?= h($unit->description) ?>" placeholder="Description (click to edit)" class="run_unit_description" name="description"></h4>
     </div>
     <div class="col-xs-3 run_unit_position">
         <h1><i class="muted fa fa-2x <?= $unit->icon ?>"></i></h1>
